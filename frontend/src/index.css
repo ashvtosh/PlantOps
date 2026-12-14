@@ -1,0 +1,16 @@
+:root {
+  font-family: 'Segoe UI', Arial, sans-serif;
+  color: #1b302b;
+  background: #f6f8f5;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+* { box-sizing: border-box; }
+body { margin: 0; min-width: 320px; }
+button, a { -webkit-tap-highlight-color: transparent; }
+button { font: inherit; }
+a { color: inherit; }
+button:focus-visible, a:focus-visible { outline: 3px solid #267b66; outline-offset: 5px; }
+button:disabled { cursor: wait; opacity: .55; }

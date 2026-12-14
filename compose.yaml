@@ -1,0 +1,86 @@
+name: plantops
+
+x-api-image: &api-image
+  image: plantops-api:local
+  build:
+    context: .
+    dockerfile: backend/PlantOps.Api/Dockerfile
+
+services:
+  sqlserver:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    environment:
+      ACCEPT_EULA: 'Y'
+      MSSQL_PID: Developer
+      MSSQL_SA_PASSWORD: ${MSSQL_SA_PASSWORD:?Run scripts/setup-database.ps1 to create your local password}
+      MSSQL_MEMORY_LIMIT_MB: '2048'
+    ports:
+      - '127.0.0.1:1433:1433'
+    volumes:
+      - sql-data:/var/opt/mssql
+      - ./database/init.sql:/tmp/plantops-init.sql:ro
+    mem_limit: 3g
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - SQLCMDPASSWORD="$$MSSQL_SA_PASSWORD" /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -C -l 5 -Q "SELECT 1" -b -o /dev/null
+      interval: 10s
+      timeout: 8s
+      retries: 18
+      start_period: 40s
+
+  db-init:
+    <<: *api-image
+    command: ["--initialize-compose-database"]
+    environment:
+      ASPNETCORE_ENVIRONMENT: Development
+      PLANTOPS_COMPOSE_SETUP: 'true'
+      PLANTOPS_SQL_SA_PASSWORD: ${MSSQL_SA_PASSWORD}
+      PLANTOPS_SQL_APP_PASSWORD: ${PLANTOPS_APP_PASSWORD:-}
+      PLANTOPS_OPERATOR_PASSWORD: ${PLANTOPS_OPERATOR_PASSWORD:-}
+      PLANTOPS_SUPERVISOR_PASSWORD: ${PLANTOPS_SUPERVISOR_PASSWORD:-}
+    volumes:
+      - bootstrap-output:/bootstrap-output
+    depends_on:
+      sqlserver:
+        condition: service_healthy
+    restart: 'no'
+    healthcheck:
+      disable: true
+
+  api:
+    <<: *api-image
+    environment:
+      ASPNETCORE_ENVIRONMENT: Development
+      ASPNETCORE_HTTP_PORTS: '8080'
+      ConnectionStrings__PlantOps: "Server=sqlserver,1433;Database=PlantOps;User ID=plantops_app;Password=${PLANTOPS_APP_PASSWORD:-};Encrypt=True;TrustServerCertificate=True;Application Name=PlantOps.Api"
+      DataProtection__KeyPath: /var/plantops/keys
+      Simulator__Enabled: 'true'
+      Notifications__Enabled: ${WEBHOOK_ENABLED:-false}
+      Notifications__Endpoint: ${WEBHOOK_ENDPOINT:-}
+      Notifications__AllowInsecureLoopback: 'false'
+    volumes:
+      - api-keys:/var/plantops/keys
+    expose:
+      - '8080'
+    depends_on:
+      sqlserver:
+        condition: service_healthy
+      db-init:
+        condition: service_completed_successfully
+
+  frontend:
+    image: plantops-frontend:local
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    ports:
+      - '127.0.0.1:${PLANTOPS_WEB_PORT:-8080}:8080'
+    depends_on:
+      api:
+        condition: service_healthy
+
+volumes:
+  sql-data:
+  api-keys:
+  bootstrap-output:

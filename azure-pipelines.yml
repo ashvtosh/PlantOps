@@ -1,0 +1,105 @@
+trigger:
+  branches:
+    include: [main]
+  paths:
+    exclude: [docs/**, README.md]
+pr:
+  branches:
+    include: [main]
+
+parameters:
+  - name: deployDemo
+    displayName: Deploy to the approved existing demo host
+    type: boolean
+    default: false
+  - name: azureServiceConnection
+    displayName: Workload identity service connection (required for deployment)
+    type: string
+    default: 'not-configured'
+
+pool:
+  vmImage: ubuntu-24.04
+
+variables:
+  buildConfiguration: Release
+  resourceGroup: rg-plantops-demo
+  webAppName: plantops-demo-ashutosh-1128
+
+stages:
+  - stage: BuildTest
+    displayName: Build, test and package
+    jobs:
+      - job: Verify
+        steps:
+          - checkout: self
+          - task: UseDotNet@2
+            inputs:
+              packageType: sdk
+              version: 10.0.x
+          - task: UseNode@1
+            inputs:
+              version: 26.x
+          - bash: dotnet restore PlantOps.sln --configfile NuGet.Config && dotnet build PlantOps.sln -c Release --no-restore --maxcpucount:1
+            displayName: Build API and test hosts
+          - bash: dotnet test tests/PlantOps.Api.Tests -c Release --no-build --filter TestCategory=Unit --logger 'trx;LogFileName=unit.trx' --results-directory .local/test-results
+            displayName: NUnit unit tests with Moq
+          - bash: bash .ci/integration.sh
+            displayName: Isolated real SQL, HTTP and webhook integration tests
+            env:
+              CI: 'true'
+          - bash: npm ci && npm run lint && npm run build
+            workingDirectory: frontend
+            displayName: Build and lint React
+          - bash: |
+              az bicep install
+              mkdir -p .local/infra
+              az bicep build --file infra/main.bicep --outfile .local/infra/main.json
+              docker build --file backend/PlantOps.Api/Dockerfile --tag plantops-api:ci .
+              docker build --file frontend/Dockerfile --tag plantops-frontend:ci .
+            displayName: Compile infrastructure and build both Docker images
+          - bash: |
+              dotnet publish backend/PlantOps.Api -c Release --no-restore --output .local/publish
+              mkdir -p .local/publish/wwwroot
+              cp -R frontend/dist/. .local/publish/wwwroot/
+              test ! -f .local/publish/appsettings.Local.json
+              python3 .ci/package.py .local/publish "$(Build.ArtifactStagingDirectory)/plantops.zip"
+              cp -R infra "$(Build.ArtifactStagingDirectory)/infra"
+            displayName: Package verified API and UI without private settings
+          - task: PublishTestResults@2
+            condition: succeededOrFailed()
+            inputs:
+              testResultsFormat: VSTest
+              testResultsFiles: .local/test-results/*.trx
+              failTaskOnFailedTests: true
+          - task: PublishPipelineArtifact@1
+            inputs:
+              targetPath: $(Build.ArtifactStagingDirectory)
+              artifact: plantops
+
+  - ${{ if eq(parameters.deployDemo, true) }}:
+    - stage: Deploy
+      displayName: Deploy to existing Azure host
+      dependsOn: BuildTest
+      condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+      jobs:
+        - deployment: DeployDemo
+          environment: plantops-demo
+          strategy:
+            runOnce:
+              deploy:
+                steps:
+                  - download: current
+                    artifact: plantops
+                  - task: AzureCLI@2
+                    displayName: Deploy with Entra authentication
+                    inputs:
+                      azureSubscription: ${{ parameters.azureServiceConnection }}
+                      scriptType: bash
+                      scriptLocation: inlineScript
+                      inlineScript: |
+                        set -euo pipefail
+                        az webapp deployment source config-zip --resource-group "$(resourceGroup)" --name "$(webAppName)" --src "$(Pipeline.Workspace)/plantops/plantops.zip" --timeout 600 --track-status true --output none
+                        host=$(az webapp show --resource-group "$(resourceGroup)" --name "$(webAppName)" --query defaultHostName --output tsv)
+                        curl --retry 12 --retry-delay 5 --retry-all-errors --fail --silent "https://$host/health/ready"
+# Deployment is opt-in. Configure an approval on environment plantops-demo before enabling it.
+# This pipeline does not create resources, grant SQL permissions or apply migrations automatically.
